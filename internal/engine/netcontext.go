@@ -57,15 +57,22 @@ type NetworkContext struct {
 // network interfaces. proxyFlag is the -proxy value ("" when the
 // flag was not given); it wins over the environment for HTTP.
 func DetectNetworkContext(proxyFlag string) NetworkContext {
+	return detectNetworkContext(proxyFlag, os.Getenv, net.Interfaces)
+}
+
+// detectNetworkContext is DetectNetworkContext with its environment
+// inputs injected, so tests do not depend on the host machine (for
+// example, macOS runners have utun interfaces up).
+func detectNetworkContext(proxyFlag string, getenv func(string) string, interfaces func() ([]net.Interface, error)) NetworkContext {
 	nc := NetworkContext{ProxyFlag: strings.TrimSpace(proxyFlag)}
 	for _, name := range proxyEnvVars {
-		if v := strings.TrimSpace(os.Getenv(name)); v != "" {
+		if v := strings.TrimSpace(getenv(name)); v != "" {
 			nc.ProxyEnv = v
 			nc.proxyEnvName = name
 			break
 		}
 	}
-	ifaces, err := net.Interfaces()
+	ifaces, err := interfaces()
 	if err != nil {
 		return nc
 	}

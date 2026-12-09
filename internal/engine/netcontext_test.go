@@ -52,7 +52,7 @@ func TestDetectNetworkContextEnv(t *testing.T) {
 	clearProxyEnv(t)
 	t.Setenv("HTTPS_PROXY", "http://proxy.example:8080")
 	t.Setenv("HTTP_PROXY", "http://other.example:3128")
-	nc := DetectNetworkContext("")
+	nc := detectNetworkContext("", envMap(map[string]string{"HTTPS_PROXY": "http://proxy.example:8080", "HTTP_PROXY": "http://other.example:3128"}), noInterfaces)
 	if nc.ProxyEnv != "http://proxy.example:8080" {
 		t.Fatalf("ProxyEnv = %q, want the HTTPS_PROXY value (first non-empty wins)", nc.ProxyEnv)
 	}
@@ -67,7 +67,7 @@ func TestDetectNetworkContextEnv(t *testing.T) {
 func TestDetectNetworkContextFlagWins(t *testing.T) {
 	clearProxyEnv(t)
 	t.Setenv("HTTPS_PROXY", "http://proxy.example:8080")
-	nc := DetectNetworkContext("http://flag.example:3128")
+	nc := detectNetworkContext("http://flag.example:3128", envMap(map[string]string{"HTTPS_PROXY": "http://proxy.example:8080"}), noInterfaces)
 	if nc.ProxyFlag != "http://flag.example:3128" {
 		t.Fatalf("ProxyFlag = %q", nc.ProxyFlag)
 	}
@@ -76,14 +76,38 @@ func TestDetectNetworkContextFlagWins(t *testing.T) {
 	}
 }
 
+func envMap(values map[string]string) func(string) string {
+	return func(name string) string { return values[name] }
+}
+
+func noInterfaces() ([]net.Interface, error) { return nil, nil }
+
 func TestDetectNetworkContextNone(t *testing.T) {
-	clearProxyEnv(t)
-	nc := DetectNetworkContext("")
+	// Inject a host with only a normal interface up and a tunnel
+	// interface down: the result must not depend on the machine
+	// running the test (macOS CI runners have utun interfaces up).
+	ifaces := func() ([]net.Interface, error) {
+		return []net.Interface{
+			{Name: "en0", Flags: net.FlagUp},
+			{Name: "utun3", Flags: 0},
+		}, nil
+	}
+	nc := detectNetworkContext("", envMap(nil), ifaces)
 	if nc.ProxyActive() || nc.ProxyEnv != "" || nc.ProxyFlag != "" {
 		t.Fatalf("expected no proxy, got %+v", nc)
 	}
 	if len(nc.Notes()) != 0 {
 		t.Fatalf("expected no notes, got %v", nc.Notes())
+	}
+}
+
+func TestDetectNetworkContextTunnelInterface(t *testing.T) {
+	ifaces := func() ([]net.Interface, error) {
+		return []net.Interface{{Name: "utun3", Flags: net.FlagUp}}, nil
+	}
+	nc := detectNetworkContext("", envMap(nil), ifaces)
+	if len(nc.VPNInterfaces) != 1 || nc.VPNInterfaces[0] != "utun3" {
+		t.Fatalf("VPNInterfaces = %v, want [utun3]", nc.VPNInterfaces)
 	}
 }
 
