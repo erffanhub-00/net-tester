@@ -80,10 +80,14 @@ esac
 func installFakePing(t *testing.T) {
 	t.Helper()
 	dir := t.TempDir()
-	if err := os.WriteFile(filepath.Join(dir, "ping"), []byte(fakePingScript), 0o755); err != nil {
+	path := filepath.Join(dir, "ping")
+	if err := os.WriteFile(path, []byte(fakePingScript), 0o755); err != nil {
 		t.Fatalf("write fake ping: %v", err)
 	}
-	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	// Production resolves ping by absolute system path (not PATH),
+	// so the fake is injected through the test override.
+	pingPathOverride = path
+	t.Cleanup(func() { pingPathOverride = "" })
 }
 
 func TestPingEndToEndFakeBinary(t *testing.T) {

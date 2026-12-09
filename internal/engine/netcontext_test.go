@@ -197,7 +197,10 @@ func TestProxyForFlagOverridesEnv(t *testing.T) {
 }
 
 func TestLivePingArgs(t *testing.T) {
-	args := LivePingArgs("example.com")
+	args, err := LivePingArgs("example.com")
+	if err != nil {
+		t.Fatalf("LivePingArgs: %v", err)
+	}
 	if len(args) == 0 || args[len(args)-1] != "example.com" {
 		t.Fatalf("args = %v, want the host last", args)
 	}

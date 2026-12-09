@@ -4,6 +4,7 @@
 package engine
 
 import (
+	"crypto/x509"
 	"math"
 	"sort"
 	"time"
@@ -34,6 +35,10 @@ type Options struct {
 	DNSTimeout  time.Duration // per-lookup DNS timeout
 	Proxy       string        // HTTP proxy URL (HTTP only), empty = none
 	DNSTestHost string        // hostname resolved by DNS-method targets
+	// TLSRootCAs, when non-nil, is the root pool used to verify
+	// HTTPS certificates instead of the system pool (custom CA /
+	// tests). Verification is never silently disabled: see httpTest.
+	TLSRootCAs *x509.CertPool
 }
 
 // DefaultOptions returns the standard run options.
@@ -98,14 +103,20 @@ func (r *Result) Failed() bool {
 // HTTP target whose requests all returned the same non-2xx/3xx
 // status, it shows the code (e.g. "HTTP 404").
 func (r *Result) DisplayStatus() string {
+	status := r.Status
 	if r.Target.Method == config.MethodHTTP || r.Target.Method == config.MethodHTTPS {
 		if r.HTTPStatus != 0 && (r.HTTPStatus < 200 || r.HTTPStatus >= 400) && r.Received > 0 {
 			if len(r.HTTPDistribution) == 1 {
-				return "HTTP " + itoa(r.HTTPStatus)
+				status = "HTTP " + itoa(r.HTTPStatus)
 			}
 		}
 	}
-	return r.Status
+	// A result measured through the unverified fallback (or with a
+	// certificate that failed verification) is always labelled.
+	if r.TLSValid != nil && !*r.TLSValid {
+		status += " (TLS invalid)"
+	}
+	return status
 }
 
 func itoa(n int) string {

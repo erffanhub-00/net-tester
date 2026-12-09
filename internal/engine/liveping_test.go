@@ -1,6 +1,10 @@
 package engine
 
-import "testing"
+import (
+	"context"
+	"strings"
+	"testing"
+)
 
 func TestParsePingReplyLine(t *testing.T) {
 	cases := []struct {
@@ -42,5 +46,28 @@ func TestLivePingStats(t *testing.T) {
 	}
 	if got := (&LivePingStats{}).LossPct(); got != 0 {
 		t.Fatalf("empty stats loss = %v, want 0", got)
+	}
+}
+
+func TestLivePingArgsValidation(t *testing.T) {
+	for _, host := range []string{"example.com", "1.1.1.1", "::1", "[::1]"} {
+		args, err := LivePingArgs(host)
+		if err != nil {
+			t.Errorf("LivePingArgs(%q): %v", host, err)
+			continue
+		}
+		last := args[len(args)-1]
+		want := strings.Trim(host, "[]")
+		if last != want {
+			t.Errorf("LivePingArgs(%q) last arg = %q, want %q", host, last, want)
+		}
+	}
+	for _, host := range []string{"-f", "-l", "-t", "a b", "a/b", "=cmd", "", strings.Repeat("a", 300)} {
+		if args, err := LivePingArgs(host); err == nil {
+			t.Errorf("LivePingArgs(%q) = %v, want error", host, args)
+		}
+		if err := StreamPing(context.Background(), host, func(string) {}); err == nil {
+			t.Errorf("StreamPing(%q) should reject the host before executing", host)
+		}
 	}
 }

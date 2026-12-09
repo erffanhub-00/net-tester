@@ -120,3 +120,73 @@ func TestSaveRoundTrip(t *testing.T) {
 		t.Fatalf("round trip target = %+v", back.Categories[0].Targets[0])
 	}
 }
+
+func TestValidateHost(t *testing.T) {
+	valid := map[string]string{
+		"example.com":          "example.com",
+		"example.com.":         "example.com",
+		"localhost":            "localhost",
+		"x":                    "x",
+		"xn--nxasmq6b.example": "xn--nxasmq6b.example",
+		"1.1.1.1":              "1.1.1.1",
+		"::1":                  "::1",
+		"[::1]":                "::1",
+		"2001:db8::1":          "2001:db8::1",
+		"  example.com  ":      "example.com",
+	}
+	for in, want := range valid {
+		got, err := ValidateHost(in)
+		if err != nil || got != want {
+			t.Errorf("ValidateHost(%q) = %q, %v; want %q, nil", in, got, err, want)
+		}
+	}
+	invalid := []string{
+		"", "-f", "-evil.example", "a b", "a/b", `a\b`, "=cmd", "+cmd", "@cmd",
+		"a=b", "a_b.example", "a..b", ".example.com", "example.com..",
+		"-bad.example", "bad-.example", "999.1.1.1", "2130706433",
+		"[1.1.1.1]", "[::1", "::1]", "fe80::1%eth0", "host:443",
+		"exa\x00mple.com", "exa\x1bmple.com", "example.com/path",
+		strings.Repeat("a", 64) + ".example",
+		strings.Repeat("a.", 200) + "example",
+	}
+	for _, in := range invalid {
+		if got, err := ValidateHost(in); err == nil {
+			t.Errorf("ValidateHost(%q) = %q, want error", in, got)
+		}
+	}
+}
+
+func TestParseCaps(t *testing.T) {
+	if _, err := Parse([]byte(strings.Repeat(" ", MaxConfigBytes+1))); err == nil ||
+		!strings.Contains(err.Error(), "too large") {
+		t.Fatalf("oversized config: err = %v, want too-large error", err)
+	}
+
+	var b strings.Builder
+	b.WriteString(`{"categories": [`)
+	for i := 0; i < MaxCategories+1; i++ {
+		if i > 0 {
+			b.WriteString(",")
+		}
+		b.WriteString(`{"name": "c` + itoa(i) + `", "targets": [{"host": "example.com", "method": "icmp"}]}`)
+	}
+	b.WriteString(`]}`)
+	if _, err := Parse([]byte(b.String())); err == nil ||
+		!strings.Contains(err.Error(), "too many categories") {
+		t.Fatalf("too many categories: err = %v", err)
+	}
+
+	b.Reset()
+	b.WriteString(`{"categories": [{"name": "big", "targets": [`)
+	for i := 0; i < MaxTargetsPerCategory+1; i++ {
+		if i > 0 {
+			b.WriteString(",")
+		}
+		b.WriteString(`{"host": "h` + itoa(i) + `.example", "method": "icmp"}`)
+	}
+	b.WriteString(`]}]}`)
+	if _, err := Parse([]byte(b.String())); err == nil ||
+		!strings.Contains(err.Error(), "too many targets") {
+		t.Fatalf("too many targets: err = %v", err)
+	}
+}

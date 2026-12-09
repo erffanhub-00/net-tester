@@ -176,6 +176,10 @@ func (a *app) onRun() {
 		targets = append(targets, c.Targets...)
 		names = append(names, c.Name)
 	}
+	if len(targets) > config.MaxTargetsPerRun {
+		showError(a.mw, fmt.Sprintf("Too many targets selected (%d, limit %d per run). Select fewer categories.", len(targets), config.MaxTargetsPerRun))
+		return
+	}
 	a.exportCats = strings.Join(names, "+")
 	opts := a.optionsFromUI()
 	a.results = nil

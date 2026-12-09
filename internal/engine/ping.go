@@ -2,7 +2,9 @@ package engine
 
 import (
 	"context"
+	"os"
 	"os/exec"
+	"path/filepath"
 	"regexp"
 	"runtime"
 	"strconv"
@@ -34,7 +36,7 @@ func ping(ctx context.Context, t config.Target, packets int, timeout time.Durati
 		r.Error = err.Error()
 		return r
 	}
-	cmd := exec.CommandContext(ctx, "ping", args...)
+	cmd := exec.CommandContext(ctx, pingExecutable(), args...)
 	hidePingWindow(cmd)
 	out, err := cmd.CombinedOutput()
 	text := string(out)
@@ -81,11 +83,45 @@ func ping(ctx context.Context, t config.Target, packets int, timeout time.Durati
 	return r
 }
 
-// pingArgs builds the platform-specific ping command line.
+// pingPathOverride lets tests substitute a fake ping binary.
+// Production code never sets it.
+var pingPathOverride string
+
+// pingExecutable resolves the system ping by absolute path where
+// practical, so a ping planted earlier in PATH (e.g. in an
+// untrusted working directory) is not executed. It falls back to
+// the bare name only when no known system location exists.
+func pingExecutable() string {
+	if pingPathOverride != "" {
+		return pingPathOverride
+	}
+	var candidates []string
+	if runtime.GOOS == "windows" {
+		if root := os.Getenv("SystemRoot"); root != "" {
+			candidates = append(candidates, filepath.Join(root, "System32", "ping.exe"))
+		}
+	} else {
+		candidates = []string{"/usr/bin/ping", "/bin/ping", "/usr/sbin/ping", "/sbin/ping"}
+	}
+	for _, candidate := range candidates {
+		if info, err := os.Stat(candidate); err == nil && !info.IsDir() {
+			return candidate
+		}
+	}
+	return "ping"
+}
+
+// pingArgs builds the platform-specific ping command line. The
+// host is strictly validated so it can never be read as an option.
 func pingArgs(host string, packets int, timeout time.Duration) ([]string, error) {
 	if packets < 1 {
 		return nil, errInvalidPackets
 	}
+	normalized, err := config.ValidateHost(host)
+	if err != nil {
+		return nil, err
+	}
+	host = normalized
 	switch runtime.GOOS {
 	case "windows":
 		// -n count, -w per-reply timeout in milliseconds.

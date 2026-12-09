@@ -2,12 +2,15 @@ package engine
 
 import (
 	"context"
+	"crypto/x509"
 	"encoding/binary"
 	"errors"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"strconv"
 	"strings"
 	"syscall"
 	"testing"
@@ -365,5 +368,70 @@ func TestApplyICMPHints(t *testing.T) {
 	}
 	if want := "host answers on other methods — ICMP may be blocked (e.g. by a VPN)"; results[0].Note != want {
 		t.Errorf("hint = %q, want %q", results[0].Note, want)
+	}
+}
+
+func tlsTestTarget(t *testing.T, srv *httptest.Server) config.Target {
+	t.Helper()
+	host, portStr, err := net.SplitHostPort(strings.TrimPrefix(srv.URL, "https://"))
+	if err != nil {
+		t.Fatalf("split %q: %v", srv.URL, err)
+	}
+	port, err := strconv.Atoi(portStr)
+	if err != nil {
+		t.Fatalf("port %q: %v", portStr, err)
+	}
+	return config.Target{Host: host, Port: port, Method: "https"}
+}
+
+// A self-signed server must be measured only through the labelled
+// unverified fallback: TLSValid=false, note + display label set.
+func TestHTTPSTestSelfSignedLabelledFallback(t *testing.T) {
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		_, _ = w.Write([]byte("ok"))
+	}))
+	defer srv.Close()
+	r := httpTest(context.Background(), tlsTestTarget(t, srv), testOptions())
+	if r.Received != 3 {
+		t.Fatalf("received = %d, want 3 via labelled fallback (status %q, err %q)", r.Received, r.Status, r.Error)
+	}
+	if r.TLSValid == nil || *r.TLSValid {
+		t.Fatalf("TLSValid = %v, want false", r.TLSValid)
+	}
+	if !strings.Contains(r.Note, "TLS invalid") {
+		t.Fatalf("Note = %q, want TLS-invalid label", r.Note)
+	}
+	if !strings.Contains(r.DisplayStatus(), "TLS invalid") {
+		t.Fatalf("DisplayStatus = %q, want TLS-invalid label", r.DisplayStatus())
+	}
+}
+
+// With the server's certificate in the root pool, the verified
+// measurement succeeds directly and reports TLSValid=true.
+func TestHTTPSTestVerified(t *testing.T) {
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		_, _ = w.Write([]byte("ok"))
+	}))
+	defer srv.Close()
+	o := testOptions()
+	pool := x509.NewCertPool()
+	pool.AddCert(srv.Certificate())
+	o.TLSRootCAs = pool
+	r := httpTest(context.Background(), tlsTestTarget(t, srv), o)
+	if r.Received != 3 || r.Status != StatusOK {
+		t.Fatalf("received=%d status=%q err=%q, want 3/OK", r.Received, r.Status, r.Error)
+	}
+	if r.TLSValid == nil || !*r.TLSValid {
+		t.Fatalf("TLSValid = %v, want true", r.TLSValid)
+	}
+	if r.Note != "" {
+		t.Fatalf("Note = %q, want empty for a verified measurement", r.Note)
+	}
+}
+
+func TestDrainHTTPBodyCapped(t *testing.T) {
+	body := io.NopCloser(strings.NewReader(strings.Repeat("x", 4*maxHTTPBodyBytes)))
+	if n := drainHTTPBody(body); n != maxHTTPBodyBytes {
+		t.Fatalf("drained %d bytes, want cap %d", n, maxHTTPBodyBytes)
 	}
 }

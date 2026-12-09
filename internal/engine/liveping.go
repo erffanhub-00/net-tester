@@ -7,6 +7,8 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+
+	"github.com/erffanhub-00/net-tester/internal/config"
 )
 
 // ParsePingReplyLine extracts the latency from one ping reply line
@@ -68,20 +70,32 @@ func (s *LivePingStats) Summary() Stats {
 
 // LivePingArgs returns the arguments for a continuous ping: on
 // Windows `ping -t host` runs until stopped; on Unix a bare
-// `ping host` does the same.
-func LivePingArgs(host string) []string {
-	if runtime.GOOS == "windows" {
-		return []string{"-t", host}
+// `ping host` does the same. The host is strictly validated
+// (config.ValidateHost) so raw GUI/pasted text can never become a
+// ping option such as -f; validation, not a `--` separator, is the
+// guard because Windows/macOS ping do not accept `--`.
+func LivePingArgs(host string) ([]string, error) {
+	normalized, err := config.ValidateHost(host)
+	if err != nil {
+		return nil, err
 	}
-	return []string{host}
+	if runtime.GOOS == "windows" {
+		return []string{"-t", normalized}, nil
+	}
+	return []string{normalized}, nil
 }
 
 // StreamPing runs the system ping continuously and calls onLine for
 // every line of output, until ctx is cancelled or ping exits. The
 // caller parses lines (see ParsePingReplyLine) and keeps the UI
-// responsive: StreamPing blocks, so run it on a goroutine.
+// responsive: StreamPing blocks, so run it on a goroutine. An
+// invalid host is rejected before anything is executed.
 func StreamPing(ctx context.Context, host string, onLine func(string)) error {
-	cmd := exec.CommandContext(ctx, "ping", LivePingArgs(host)...)
+	args, err := LivePingArgs(host)
+	if err != nil {
+		return err
+	}
+	cmd := exec.CommandContext(ctx, pingExecutable(), args...)
 	hidePingWindow(cmd)
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {

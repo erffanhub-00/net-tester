@@ -22,6 +22,9 @@ func TestParseTargetLine(t *testing.T) {
 		{"EXAMPLE.COM HTTPS", Target{Host: "EXAMPLE.COM", Port: 443, Method: "https"}, false, ""},
 		{"  google.com:443  ", Target{Host: "google.com", Port: 443, Method: "tcp"}, false, ""},
 		{"[::1]:8080 tcp", Target{Host: "::1", Port: 8080, Method: "tcp"}, false, ""},
+		{"[::1]", Target{Host: "::1", Port: 0, Method: "icmp"}, false, ""},
+		{"=cmd", Target{}, false, "invalid host"},
+		{"a/b", Target{}, false, "bad host"},
 		{"", Target{}, true, ""},
 		{"   ", Target{}, true, ""},
 		{"# a comment", Target{}, true, ""},
@@ -118,11 +121,68 @@ func TestMergeFile(t *testing.T) {
 		}},
 		{Name: "new", Description: "New", Targets: []Target{{Host: "c.example", Port: 0, Method: "icmp"}}},
 	}}
-	addedCat, addedTgt, skipped := MergeFile(dst, src)
+	addedCat, addedTgt, skipped, err := MergeFile(dst, src)
+	if err != nil {
+		t.Fatalf("MergeFile: %v", err)
+	}
 	if addedCat != 1 || addedTgt != 2 || skipped != 1 {
 		t.Fatalf("MergeFile = %d/%d/%d, want 1/2/1", addedCat, addedTgt, skipped)
 	}
 	if len(dst.Categories) != 2 || len(dst.Categories[0].Targets) != 2 {
 		t.Fatalf("merged file = %+v", dst)
+	}
+}
+
+func TestParseImportCaps(t *testing.T) {
+	added, skipped := ParseImport(strings.Repeat("x", MaxImportBytes+1), nil)
+	if len(added) != 0 || len(skipped) != 1 || !strings.Contains(skipped[0].Reason, "too large") {
+		t.Fatalf("oversized import: added=%d skipped=%v", len(added), skipped)
+	}
+
+	var b strings.Builder
+	for i := 0; i < MaxTargetsPerCategory+10; i++ {
+		b.WriteString("h" + itoa(i) + ".example\n")
+	}
+	added, skipped = ParseImport(b.String(), nil)
+	if len(added) != MaxTargetsPerCategory {
+		t.Fatalf("added = %d, want cap %d", len(added), MaxTargetsPerCategory)
+	}
+	foundLimit := false
+	for _, s := range skipped {
+		if strings.Contains(s.Reason, "category limit") {
+			foundLimit = true
+		}
+	}
+	if !foundLimit {
+		t.Fatalf("skipped = %v, want a category-limit entry", skipped)
+	}
+
+	// Existing targets count against the cap.
+	existing := make([]Target, MaxTargetsPerCategory)
+	for i := range existing {
+		existing[i] = Target{Host: "e" + itoa(i) + ".example", Method: "icmp"}
+	}
+	added, _ = ParseImport("new.example\n", existing)
+	if len(added) != 0 {
+		t.Fatalf("added = %d into a full category, want 0", len(added))
+	}
+}
+
+func TestMergeFileCapLeavesDstUnchanged(t *testing.T) {
+	dst := &File{Categories: []Category{
+		{Name: "cdn", Targets: []Target{{Host: "a.example", Method: "icmp"}}},
+	}}
+	src := &File{}
+	for i := 0; i < MaxCategories; i++ {
+		src.Categories = append(src.Categories, Category{
+			Name:    "c" + itoa(i),
+			Targets: []Target{{Host: "example.com", Method: "icmp"}},
+		})
+	}
+	if _, _, _, err := MergeFile(dst, src); err == nil {
+		t.Fatal("merge past the category cap should fail")
+	}
+	if len(dst.Categories) != 1 || dst.Categories[0].Name != "cdn" {
+		t.Fatalf("dst changed on failed merge: %+v", dst.Categories)
 	}
 }

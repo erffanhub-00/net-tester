@@ -4,7 +4,6 @@ package main
 
 import (
 	"fmt"
-	"os"
 	"strings"
 
 	"github.com/erffanhub-00/net-tester/internal/config"
@@ -124,8 +123,12 @@ func (a *app) importText(dest, text string) {
 		existing = cat.Targets
 	}
 	added, skipped := config.ParseImport(text, existing)
-	if len(added) == 0 && len(skipped) == 0 {
-		showInfo(a.mw, "Nothing to import — paste some targets first.")
+	if len(added) == 0 {
+		if len(skipped) == 0 {
+			showInfo(a.mw, "Nothing to import — paste some targets first.")
+		} else {
+			showInfo(a.mw, importSummary(0, dest, skipped))
+		}
 		return
 	}
 	if !ok {
@@ -168,7 +171,7 @@ func (a *app) importFromFile(dlg *walk.Dialog, textEdit *walk.TextEdit, jsonImpo
 	if !ok {
 		return
 	}
-	data, err := os.ReadFile(fd.FilePath)
+	data, err := config.ReadImportFile(fd.FilePath)
 	if err != nil {
 		showError(a.mw, "Could not read the file: "+err.Error())
 		return
@@ -189,7 +192,11 @@ func (a *app) importJSONFile(dlg *walk.Dialog, data []byte, jsonImported *bool) 
 		return
 	}
 	candidate := a.configCopy()
-	addedCat, addedTgt, skipped := config.MergeFile(candidate, imported)
+	addedCat, addedTgt, skipped, err := config.MergeFile(candidate, imported)
+	if err != nil {
+		showError(a.mw, "Import rejected: "+err.Error())
+		return
+	}
 	if err := config.Save(a.cfgPath, candidate); err != nil {
 		showError(a.mw, "Could not save categories.json: "+err.Error())
 		return

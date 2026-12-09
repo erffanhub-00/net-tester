@@ -16,6 +16,40 @@ import (
 	"github.com/erffanhub-00/net-tester/internal/config"
 )
 
+// maxHTTPBodyBytes caps how much of a response body is drained.
+// The status is already known; draining more only burns bandwidth
+// and CPU on a hostile or broken server.
+const maxHTTPBodyBytes = 64 * 1024
+
+// httpSamples is one measurement pass over a target.
+type httpSamples struct {
+	samples      []float64
+	distribution map[int]int
+	connectTimes []float64
+	ttfbTimes    []float64
+	tlsTimes     []float64
+	timeouts     int
+	certErrors   int
+	requestErr   string
+}
+
+// drainHTTPBody discards at most maxHTTPBodyBytes and closes body.
+func drainHTTPBody(body io.ReadCloser) int64 {
+	n, _ := io.Copy(io.Discard, io.LimitReader(body, maxHTTPBodyBytes))
+	body.Close()
+	return n
+}
+
+// isCertError reports whether err is a TLS certificate
+// verification failure (as opposed to a network failure).
+func isCertError(err error) bool {
+	var certErr *tls.CertificateVerificationError
+	if errors.As(err, &certErr) {
+		return true
+	}
+	return strings.Contains(err.Error(), "certificate")
+}
+
 // httpTest performs N HTTP(S) requests and measures per-request
 // timings with httptrace: DNS (measured once, separately), connect
 // time, TLS handshake time, time to first byte and total time.
@@ -24,10 +58,16 @@ import (
 // A response that arrives counts as a sample even when its status
 // is an error code (404, 500, ...): the server answered, so the
 // network path works. Only transport errors and timeouts count as
-// loss. TLS validity is probed separately (see probeTLS): the
-// per-sample client skips verification so a bad certificate does
-// not hide the application measurement, while the probe reports
-// the certificate problem honestly.
+// loss.
+//
+// HTTPS is measured with certificate verification ON, on the same
+// connections that produce the samples (no separate probe, so no
+// probe/measure gap). Only when verification fails and no verified
+// sample arrived does it re-measure with verification off, and
+// that fallback is labelled: TLSValid=false, a Note, a
+// "(TLS invalid)" display status, and the score penalty. When no
+// response arrives at all, TLSValid stays nil (unknown) and the
+// Note says so — unknown is never reported as valid.
 func httpTest(ctx context.Context, t config.Target, o Options) *Result {
 	r := &Result{Target: t, Sent: o.Packets, HTTPDistribution: map[int]int{}}
 
@@ -47,79 +87,118 @@ func httpTest(ctx context.Context, t config.Target, o Options) *Result {
 	r.ResolvedIP = ip
 	r.DNSMs = dnsMs
 
-	// TLS probe for HTTPS targets (once, not per sample).
-	if t.Method == config.MethodHTTPS {
-		valid, handshakeMs, err := probeTLS(ctx, t.Host, t.Port, o.HTTPTimeout)
-		if err == nil {
-			r.TLSValid = &valid
-			r.TLSHandshakeMs = handshakeMs
+	// measure runs the sample loop. insecure=false is the normal,
+	// verified measurement; insecure=true is only the labelled
+	// fallback after certificate verification has already failed.
+	measure := func(insecure bool) httpSamples {
+		out := httpSamples{distribution: map[int]int{}}
+		// dialMs holds the TCP connect time of the current request,
+		// measured in DialContext below.
+		var dialMs float64
+		transport := &http.Transport{
+			DisableKeepAlives: true,
+			TLSClientConfig: &tls.Config{
+				MinVersion: tls.VersionTLS12,
+				RootCAs:    o.TLSRootCAs,
+				// Only ever true for the labelled fallback above.
+				InsecureSkipVerify: insecure, //nolint:gosec // labelled TLS-invalid fallback
+			},
+			// Measure the TCP connect in the dialer itself: httptrace
+			// ConnectStart/ConnectDone do not fire on every platform
+			// (Windows CI measured connect=0 for localhost), while the
+			// dial always runs, so this is the reliable measurement.
+			DialContext: func(dialCtx context.Context, network, addr string) (net.Conn, error) {
+				start := time.Now()
+				conn, err := (&net.Dialer{Timeout: o.HTTPTimeout}).DialContext(dialCtx, network, addr)
+				dialMs = time.Since(start).Seconds() * 1000
+				return conn, err
+			},
+			Proxy: proxyFor(o),
 		}
-	}
+		defer transport.CloseIdleConnections()
+		client := &http.Client{Transport: transport, Timeout: o.HTTPTimeout}
 
-	// dialMs holds the TCP connect time of the current request,
-	// measured in DialContext below.
-	var dialMs float64
-	transport := &http.Transport{
-		DisableKeepAlives: true,
-		TLSClientConfig:   &tls.Config{InsecureSkipVerify: true}, // validity comes from probeTLS
-		// Measure the TCP connect in the dialer itself: httptrace
-		// ConnectStart/ConnectDone do not fire on every platform
-		// (Windows CI measured connect=0 for localhost), while the
-		// dial always runs, so this is the reliable measurement.
-		DialContext: func(dialCtx context.Context, network, addr string) (net.Conn, error) {
-			start := time.Now()
-			conn, err := (&net.Dialer{Timeout: o.HTTPTimeout}).DialContext(dialCtx, network, addr)
-			dialMs = time.Since(start).Seconds() * 1000
-			return conn, err
-		},
-		Proxy: proxyFor(o),
-	}
-	client := &http.Client{Transport: transport, Timeout: o.HTTPTimeout}
-
-	var timeouts int
-	var connectTimes, ttfbTimes, totalTimes []float64
-	for i := 0; i < o.Packets; i++ {
-		if ctx.Err() != nil {
-			break
-		}
-		var ttfbMs float64
-		var firstByte time.Time
-		dialMs = 0
-		trace := &httptrace.ClientTrace{
-			GotFirstResponseByte: func() { firstByte = time.Now() },
-		}
-		reqCtx := httptrace.WithClientTrace(ctx, trace)
-		req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, targetURL, nil)
-		if err != nil {
-			r.Error = err.Error()
-			continue
-		}
-		start := time.Now()
-		resp, err := client.Do(req)
-		total := time.Since(start).Seconds() * 1000
-		if err != nil {
-			if isTimeout(err) {
-				timeouts++
+		for i := 0; i < o.Packets; i++ {
+			if ctx.Err() != nil {
+				break
 			}
-			continue
+			var firstByte, tlsStart time.Time
+			var tlsMs float64
+			dialMs = 0
+			trace := &httptrace.ClientTrace{
+				GotFirstResponseByte: func() { firstByte = time.Now() },
+				TLSHandshakeStart:    func() { tlsStart = time.Now() },
+				TLSHandshakeDone: func(_ tls.ConnectionState, err error) {
+					if err == nil && !tlsStart.IsZero() {
+						tlsMs = time.Since(tlsStart).Seconds() * 1000
+					}
+				},
+			}
+			reqCtx := httptrace.WithClientTrace(ctx, trace)
+			req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, targetURL, nil)
+			if err != nil {
+				out.requestErr = err.Error()
+				continue
+			}
+			start := time.Now()
+			resp, err := client.Do(req)
+			total := time.Since(start).Seconds() * 1000
+			if err != nil {
+				if isTimeout(err) {
+					out.timeouts++
+				}
+				if isCertError(err) {
+					out.certErrors++
+				}
+				continue
+			}
+			drainHTTPBody(resp.Body)
+			ttfbMs := firstByte.Sub(start).Seconds() * 1000
+			if ttfbMs <= 0 {
+				// First byte was already in when Do returned (or the
+				// trace hook did not fire); time-to-headers is the
+				// honest fallback.
+				ttfbMs = total
+			}
+			out.distribution[resp.StatusCode]++
+			out.samples = append(out.samples, total)
+			out.connectTimes = append(out.connectTimes, dialMs)
+			out.ttfbTimes = append(out.ttfbTimes, ttfbMs)
+			if tlsMs > 0 {
+				out.tlsTimes = append(out.tlsTimes, tlsMs)
+			}
 		}
-		// Drain the body so the connection can close cleanly.
-		_, _ = io.Copy(io.Discard, resp.Body)
-		resp.Body.Close()
-		ttfbMs = firstByte.Sub(start).Seconds() * 1000
-		if ttfbMs <= 0 {
-			// First byte was already in when Do returned (or the
-			// trace hook did not fire); time-to-headers is the
-			// honest fallback.
-			ttfbMs = total
-		}
-		r.HTTPDistribution[resp.StatusCode]++
-		r.Samples = append(r.Samples, total)
-		connectTimes = append(connectTimes, dialMs)
-		ttfbTimes = append(ttfbTimes, ttfbMs)
-		totalTimes = append(totalTimes, total)
+		return out
 	}
-	_ = totalTimes
+
+	measured := measure(false)
+	if t.Method == config.MethodHTTPS {
+		switch {
+		case measured.certErrors > 0 && len(measured.samples) == 0:
+			valid := false
+			r.TLSValid = &valid
+			r.Note = "TLS invalid — measured without certificate verification"
+			measured = measure(true)
+		case measured.certErrors > 0:
+			valid := false
+			r.TLSValid = &valid
+			r.Note = "TLS invalid — some requests failed certificate verification"
+		case len(measured.samples) > 0:
+			valid := true
+			r.TLSValid = &valid
+		default:
+			// No verified response: validity is unknown, not good.
+			r.Note = "TLS validity unknown — no verified response"
+		}
+	}
+	r.Samples = measured.samples
+	r.HTTPDistribution = measured.distribution
+	if measured.requestErr != "" && len(measured.samples) == 0 {
+		r.Error = measured.requestErr
+	}
+	timeouts := measured.timeouts
+	connectTimes, ttfbTimes := measured.connectTimes, measured.ttfbTimes
+	r.TLSHandshakeMs = avgOf(measured.tlsTimes)
 
 	r.Received = len(r.Samples)
 	if r.Sent > 0 {
@@ -259,32 +338,4 @@ func dominantStatus(dist map[int]int) int {
 		}
 	}
 	return best
-}
-
-// probeTLS dials host:port once with full certificate verification
-// and returns whether the certificate is valid plus the handshake
-// time in milliseconds. A certificate error returns valid=false
-// with a nil error (the handshake itself completed far enough to
-// judge the certificate); network errors return an error.
-func probeTLS(ctx context.Context, host string, port int, timeout time.Duration) (bool, float64, error) {
-	d := net.Dialer{Timeout: timeout}
-	start := time.Now()
-	conn, err := tls.DialWithDialer(&d, "tcp", net.JoinHostPort(host, itoa(port)), &tls.Config{
-		ServerName: host,
-	})
-	ms := time.Since(start).Seconds() * 1000
-	if err != nil {
-		var certErr *tls.CertificateVerificationError
-		if errors.As(err, &certErr) {
-			return false, ms, nil
-		}
-		// Hostname mismatch and other verification failures also
-		// surface as certificate errors in Go's TLS stack.
-		if strings.Contains(err.Error(), "certificate") {
-			return false, ms, nil
-		}
-		return false, ms, err
-	}
-	conn.Close()
-	return true, ms, nil
 }

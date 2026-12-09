@@ -230,3 +230,86 @@ func TestExportSelected(t *testing.T) {
 		}
 	})
 }
+
+func TestSanitizeCSVCell(t *testing.T) {
+	cases := map[string]string{
+		"=2+5":        "'=2+5",
+		"+2+5":        "'+2+5",
+		"-2+5":        "'-2+5",
+		"@SUM(1)":     "'@SUM(1)",
+		"\t=2+5":      "'\t=2+5",
+		"  =2+5":      "'  =2+5",
+		"\r=2+5":      "'\r=2+5",
+		"example.com": "example.com",
+		"98.7":        "98.7",
+		"":            "",
+		"OK":          "OK",
+	}
+	for in, want := range cases {
+		if got := sanitizeCSVCell(in); got != want {
+			t.Errorf("sanitizeCSVCell(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
+
+func TestWriteCSVFormulaInjection(t *testing.T) {
+	results := []*engine.Result{{
+		Target:  config.Target{Host: "=2+5", Port: 443, Method: "@SUM(1)"},
+		Status:  "+cmd",
+		Grade:   "\t=cmd",
+		Samples: []float64{1}, Sent: 1, Received: 1,
+		ResolvedIP: "-1.2.3.4",
+	}}
+	path := filepath.Join(t.TempDir(), "out.csv")
+	if err := WriteCSV(path, results); err != nil {
+		t.Fatalf("WriteCSV: %v", err)
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	rows, err := csv.NewReader(f).ReadAll()
+	if err != nil {
+		t.Fatalf("csv parse: %v", err)
+	}
+	row := rows[1]
+	// host, method, status, grade, resolved_ip are all prefixed.
+	for _, idx := range []int{1, 3, 4, 6, 18} {
+		if !strings.HasPrefix(row[idx], "'") {
+			t.Errorf("csv cell %d = %q, want quote-prefixed", idx, row[idx])
+		}
+	}
+}
+
+func TestSanitizeCategoryFilename(t *testing.T) {
+	cases := map[string]string{
+		"cdn":                    "cdn",
+		"../../evil":             "evil",
+		`..\..\evil`:             "evil",
+		"a/b/c":                  "a-b-c",
+		"my category":            "my-category",
+		"...":                    "category",
+		"":                       "category",
+		"CON":                    "CON-category",
+		"a+b":                    "a-b",
+		strings.Repeat("a", 100): strings.Repeat("a", 64),
+	}
+	for in, want := range cases {
+		if got := sanitizeCategoryFilename(in); got != want {
+			t.Errorf("sanitizeCategoryFilename(%q) = %q, want %q", in, got, want)
+		}
+	}
+
+	dir := t.TempDir()
+	csvPath, _, err := ExportSelected(dir, "../../evil", sampleResults(), engine.NetworkContext{}, true, false)
+	if err != nil {
+		t.Fatalf("ExportSelected: %v", err)
+	}
+	if filepath.Dir(csvPath) != dir {
+		t.Fatalf("export escaped its directory: %q", csvPath)
+	}
+	if strings.Contains(filepath.Base(csvPath), "..") {
+		t.Fatalf("export filename still contains traversal: %q", csvPath)
+	}
+}

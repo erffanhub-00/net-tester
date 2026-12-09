@@ -120,8 +120,13 @@ func ApplyICMPHints(results []*Result) {
 	}
 }
 
-// runOne dispatches a target to the right test by method.
+// runOne dispatches a target to the right test by method. The
+// target is re-validated here (defense in depth) so no caller can
+// reach ping argv, a URL, or a dial with an unvalidated host.
 func runOne(ctx context.Context, t config.Target, o Options) *Result {
+	if err := config.ValidateTarget(&t); err != nil {
+		return &Result{Target: t, Status: StatusFailed, Error: err.Error()}
+	}
 	switch t.Method {
 	case config.MethodICMP:
 		return ping(ctx, t, o.Packets, o.PingTimeout)

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/erffanhub-00/net-tester/internal/config"
 	"github.com/erffanhub-00/net-tester/internal/engine"
 	. "github.com/lxn/walk/declarative"
 )
@@ -73,9 +74,9 @@ func (a *app) onPingStart() {
 	if a.pingRunning {
 		return
 	}
-	host := strings.TrimSpace(a.pingHostEdit.Text())
-	if host == "" {
-		showInfo(a.mw, "Enter a host to ping.")
+	host, err := config.ValidateHost(a.pingHostEdit.Text())
+	if err != nil {
+		showError(a.mw, "Invalid host: "+err.Error())
 		return
 	}
 	a.pingMu.Lock()

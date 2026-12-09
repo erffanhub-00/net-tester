@@ -83,6 +83,10 @@ func splitHostPort(field string) (host string, port int, portGiven bool, err err
 	if strings.Contains(field, "://") {
 		return "", 0, false, fmt.Errorf("looks like a URL — paste host[:port] [method] instead")
 	}
+	if strings.HasPrefix(field, "[") && strings.HasSuffix(field, "]") {
+		// Bracketed IPv6 with no port; ValidateTarget checks it.
+		return field[1 : len(field)-1], 0, false, nil
+	}
 	if strings.HasPrefix(field, "[") {
 		h, p, err := net.SplitHostPort(field)
 		if err != nil {
@@ -125,9 +129,24 @@ type ImportSkip struct {
 // Blank lines and comments are ignored silently. It returns the new
 // targets and one entry per skipped line, in input order.
 func ParseImport(text string, existing []Target) (added []Target, skipped []ImportSkip) {
+	if len(text) > MaxImportBytes {
+		return nil, []ImportSkip{{Reason: fmt.Sprintf("import is too large (limit %d bytes)", MaxImportBytes)}}
+	}
+	// The destination category is capped, so an import can never
+	// push it past MaxTargetsPerCategory.
+	maxAdded := MaxTargetsPerCategory - len(existing)
+	if maxAdded < 0 {
+		maxAdded = 0
+	}
 	seen := map[string]bool{}
 	for _, t := range existing {
 		seen[t.Key()] = true
+	}
+	overLimit := 0
+	addSkip := func(line, reason string) {
+		if len(skipped) < maxImportSkipsRecorded {
+			skipped = append(skipped, ImportSkip{Line: line, Reason: reason})
+		}
 	}
 	for _, line := range strings.Split(text, "\n") {
 		trimmed := strings.TrimSpace(line)
@@ -139,15 +158,24 @@ func ParseImport(text string, existing []Target) (added []Target, skipped []Impo
 			continue
 		}
 		if err != nil {
-			skipped = append(skipped, ImportSkip{Line: trimmed, Reason: err.Error()})
+			addSkip(trimmed, err.Error())
 			continue
 		}
 		if seen[t.Key()] {
-			skipped = append(skipped, ImportSkip{Line: trimmed, Reason: "duplicate target"})
+			addSkip(trimmed, "duplicate target")
+			continue
+		}
+		if len(added) >= maxAdded {
+			overLimit++
 			continue
 		}
 		seen[t.Key()] = true
 		added = append(added, t)
+	}
+	if overLimit > 0 {
+		skipped = append(skipped, ImportSkip{
+			Reason: fmt.Sprintf("%d target(s) skipped: category limit is %d targets", overLimit, MaxTargetsPerCategory),
+		})
 	}
 	return added, skipped
 }
@@ -156,12 +184,24 @@ func ParseImport(text string, existing []Target) (added []Target, skipped []Impo
 // that do not exist yet are appended whole; for categories that
 // already exist, only the non-duplicate targets are appended. It
 // returns the numbers of categories added, targets added and
-// targets skipped as duplicates.
-func MergeFile(dst, src *File) (addedCategories, addedTargets, skippedTargets int) {
+// targets skipped as duplicates. The merge is built on a copy and
+// validated against the category/target caps first: on error dst
+// is left unchanged.
+func MergeFile(dst, src *File) (addedCategories, addedTargets, skippedTargets int, err error) {
+	if dst == nil || src == nil {
+		return 0, 0, 0, fmt.Errorf("cannot merge an empty config")
+	}
+	merged := &File{Categories: make([]Category, len(dst.Categories))}
+	for i, c := range dst.Categories {
+		merged.Categories[i] = c
+		merged.Categories[i].Targets = append([]Target(nil), c.Targets...)
+	}
 	for _, sc := range src.Categories {
-		dc, ok := dst.Find(sc.Name)
+		dc, ok := merged.Find(sc.Name)
 		if !ok {
-			dst.Categories = append(dst.Categories, sc)
+			cat := sc
+			cat.Targets = append([]Target(nil), sc.Targets...)
+			merged.Categories = append(merged.Categories, cat)
 			addedCategories++
 			addedTargets += len(sc.Targets)
 			continue
@@ -180,5 +220,11 @@ func MergeFile(dst, src *File) (addedCategories, addedTargets, skippedTargets in
 			addedTargets++
 		}
 	}
-	return addedCategories, addedTargets, skippedTargets
+	// allowEmptyCategories: dst may hold a just-created GUI
+	// category with no targets yet; caps still apply.
+	if err := validateFile(merged, true); err != nil {
+		return 0, 0, 0, err
+	}
+	*dst = *merged
+	return addedCategories, addedTargets, skippedTargets, nil
 }

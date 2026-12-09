@@ -62,8 +62,8 @@ func Table(w io.Writer, results []*engine.Result) {
 			rank = strconv.Itoa(r.Rank)
 		}
 		fmt.Fprintf(w, "%-4s  %-21s  %-11s  %5.1f%%  %6.1f  %6.1f  %6.1f  %5.1f  %s\n",
-			rank, truncate(name, 21), statusColor(r.DisplayStatus()),
-			r.LossPct, r.Avg, r.P95, r.Jitter, r.Score, r.Grade)
+			rank, truncate(name, 21), statusColor(cleanDisplay(r.DisplayStatus())),
+			r.LossPct, r.Avg, r.P95, r.Jitter, r.Score, cleanDisplay(r.Grade))
 	}
 }
 
@@ -110,21 +110,21 @@ func Summary(w io.Writer, results []*engine.Result) {
 	}
 	fmt.Fprintf(w, "\n%d targets tested, %d OK, %d failed.\n", total, total-failed, failed)
 	if best != nil {
-		fmt.Fprintf(w, "Top ranked: %s (score %.1f, %s)\n", best.Target.Host, best.Score, best.Grade)
+		fmt.Fprintf(w, "Top ranked: %s (score %.1f, %s)\n", cleanDisplay(best.Target.Host), best.Score, cleanDisplay(best.Grade))
 	}
 }
 
 // Detail renders the per-target detail view.
 func Detail(w io.Writer, r *engine.Result) {
-	fmt.Fprintf(w, "\n%s\n", color(colorBold, "Detail: "+r.Target.Host))
-	fmt.Fprintf(w, "  Method:   %s\n", r.Target.Method)
+	fmt.Fprintf(w, "\n%s\n", color(colorBold, "Detail: "+cleanDisplay(r.Target.Host)))
+	fmt.Fprintf(w, "  Method:   %s\n", cleanDisplay(r.Target.Method))
 	if r.Target.Port != 0 {
 		fmt.Fprintf(w, "  Port:     %d\n", r.Target.Port)
 	}
 	if r.ResolvedIP != "" {
-		fmt.Fprintf(w, "  Resolved: %s\n", r.ResolvedIP)
+		fmt.Fprintf(w, "  Resolved: %s\n", cleanDisplay(r.ResolvedIP))
 	}
-	fmt.Fprintf(w, "  Status:   %s\n", statusColor(r.DisplayStatus()))
+	fmt.Fprintf(w, "  Status:   %s\n", statusColor(cleanDisplay(r.DisplayStatus())))
 	fmt.Fprintf(w, "  Samples:  %d sent, %d received, %.1f%% loss\n", r.Sent, r.Received, r.LossPct)
 	if !r.Failed() {
 		fmt.Fprintf(w, "  Latency:  avg %.1f ms, min %.1f, max %.1f, p50 %.1f, p95 %.1f, p99 %.1f\n",
@@ -145,7 +145,7 @@ func Detail(w io.Writer, r *engine.Result) {
 		if r.TLSValid != nil {
 			fmt.Fprintf(w, "  TLS:      valid=%v, handshake %.1f ms\n", *r.TLSValid, r.TLSHandshakeMs)
 		}
-		fmt.Fprintf(w, "  Score:    %.1f (%s)\n", r.Score, r.Grade)
+		fmt.Fprintf(w, "  Score:    %.1f (%s)\n", r.Score, cleanDisplay(r.Grade))
 		// Per-sample latency bars.
 		max := r.Max
 		if max <= 0 {
@@ -157,8 +157,11 @@ func Detail(w io.Writer, r *engine.Result) {
 			fmt.Fprintf(w, "    #%d %-30s %6.1f ms\n", i+1, strings.Repeat("#", bars), s)
 		}
 	}
+	if r.Note != "" {
+		fmt.Fprintf(w, "  Note:     %s\n", cleanDisplay(r.Note))
+	}
 	if r.Error != "" {
-		fmt.Fprintf(w, "  Error:    %s\n", r.Error)
+		fmt.Fprintf(w, "  Error:    %s\n", cleanDisplay(r.Error))
 	}
 }
 
@@ -206,7 +209,7 @@ func ExportSelected(dir, category string, results []*engine.Result, nc engine.Ne
 		return "", "", fmt.Errorf("cannot create output dir: %w", err)
 	}
 	stamp := time.Now().Format("20060102-150405")
-	base := "net-tester_" + category + "_" + stamp
+	base := "net-tester_" + sanitizeCategoryFilename(category) + "_" + stamp
 	if wantCSV {
 		csvPath = filepath.Join(dir, base+".csv")
 		if err := WriteCSV(csvPath, results); err != nil {
@@ -236,6 +239,81 @@ var csvHeader = []string{
 	"http_status", "tls_valid",
 }
 
+// sanitizeCSVCell neutralizes spreadsheet formula injection: a
+// cell whose first non-space character is =, +, -, or @ (or that
+// starts with a tab/CR, which some spreadsheets strip before
+// evaluating) is prefixed with a single quote so Excel/Sheets
+// treat it as text. Normal values are unchanged.
+func sanitizeCSVCell(s string) string {
+	if s == "" {
+		return s
+	}
+	if s[0] == '\t' || s[0] == '\r' {
+		return "'" + s
+	}
+	trimmed := strings.TrimLeft(s, " \t\r\n")
+	if trimmed != "" {
+		switch trimmed[0] {
+		case '=', '+', '-', '@':
+			return "'" + s
+		}
+	}
+	return s
+}
+
+func sanitizeCSVRow(row []string) []string {
+	out := make([]string, len(row))
+	for i, cell := range row {
+		out[i] = sanitizeCSVCell(cell)
+	}
+	return out
+}
+
+// sanitizeCategoryFilename makes a category name safe to embed in
+// an export filename: only [A-Za-z0-9._-] survive (everything
+// else, including path separators, becomes '-'), leading/trailing
+// dots and dashes are trimmed, the result is length-capped, and
+// Windows reserved device names are avoided. "../../evil" becomes
+// "evil"; an all-punctuation name becomes "category".
+func sanitizeCategoryFilename(category string) string {
+	var b strings.Builder
+	for _, r := range category {
+		switch {
+		case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r >= '0' && r <= '9',
+			r == '.', r == '_', r == '-':
+			b.WriteRune(r)
+		default:
+			b.WriteByte('-')
+		}
+	}
+	name := strings.Trim(b.String(), ".-_")
+	if len(name) > 64 {
+		name = strings.Trim(name[:64], ".-_")
+	}
+	if name == "" {
+		return "category"
+	}
+	switch strings.ToUpper(name) {
+	case "CON", "PRN", "AUX", "NUL",
+		"COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9",
+		"LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9":
+		return name + "-category"
+	}
+	return name
+}
+
+// cleanDisplay strips control characters (including ESC) from
+// untrusted strings before terminal output, so imported data
+// cannot spoof or clear the terminal.
+func cleanDisplay(s string) string {
+	return strings.Map(func(r rune) rune {
+		if r < 0x20 || r == 0x7f {
+			return '?'
+		}
+		return r
+	}, s)
+}
+
 // WriteCSV writes the results table to path. Export uses it for
 // the timestamped file; the GUI uses it for the export dialog.
 func WriteCSV(path string, results []*engine.Result) error {
@@ -245,7 +323,7 @@ func WriteCSV(path string, results []*engine.Result) error {
 	}
 	defer f.Close()
 	w := csv.NewWriter(f)
-	if err := w.Write(csvHeader); err != nil {
+	if err := w.Write(sanitizeCSVRow(csvHeader)); err != nil {
 		return err
 	}
 	for _, r := range results {
@@ -262,7 +340,7 @@ func WriteCSV(path string, results []*engine.Result) error {
 			r.ResolvedIP, f1(r.DNSMs), f1(r.ConnectMs), f1(r.TTFBMs), f1(r.TotalMs),
 			itoaOrEmpty(r.HTTPStatus), tlsValid,
 		}
-		if err := w.Write(row); err != nil {
+		if err := w.Write(sanitizeCSVRow(row)); err != nil {
 			return err
 		}
 	}
@@ -315,11 +393,11 @@ func itoaOrEmpty(n int) string {
 // when it does not apply, e.g. icmp/dns), so two targets on the
 // same host stay distinguishable.
 func displayName(r *engine.Result) string {
-	name := r.Target.Host
+	name := cleanDisplay(r.Target.Host)
 	if r.Target.Port != 0 {
 		name += ":" + strconv.Itoa(r.Target.Port)
 	}
-	return name + "/" + r.Target.Method
+	return name + "/" + cleanDisplay(r.Target.Method)
 }
 
 func truncate(s string, n int) string {
